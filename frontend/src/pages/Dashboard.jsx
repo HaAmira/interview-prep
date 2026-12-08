@@ -8,11 +8,6 @@ const Dashboard = () => {
   // const { user, logout } = useContext(AuthContext);
   const navigate = useNavigate();
 
-  const [isDarkMode, setIsDarkMode] = useState(() => {
-    const savedTheme = localStorage.getItem('theme');
-    return savedTheme ? savedTheme === 'dark' : true;
-  });
-
   const [role, setRole] = useState('');
   const [company, setCompany] = useState('');
   const [jd, setJd] = useState('');
@@ -35,8 +30,10 @@ const Dashboard = () => {
         headers: { Authorization: `Bearer ${token}` }
       });
 
-      const { interviewId, message } = res.data;
-      navigate(`/interview/${interviewId}`, { state: { initialMessage: message } });
+      const { interviewId, message, questionCount, maxQuestions } = res.data;
+      navigate(`/interview/${interviewId}`, {
+        state: { initialMessage: message, questionCount, maxQuestions }
+      });
     } catch (err) {
       console.error(err);
       alert(`Failed to start interview check ${err}`);
@@ -48,8 +45,10 @@ const Dashboard = () => {
   return (
     <div style={{ padding: '2rem', maxWidth: '800px', margin: '0 auto', width: '100%' }}>
 
-      <div className="glass-panel animate-fade-in">
-        <h2 style={{ marginBottom: '1.5rem' }}>Start New Interview</h2>
+      <div className="">
+        <h2 style={{ marginBottom: '1.5rem' }}>
+          Start New Interview
+        </h2>
 
         <div className="tab-buttons" style={{ display: 'flex', gap: '1rem', marginBottom: '1.5rem' }}>
           <button
@@ -75,16 +74,16 @@ const Dashboard = () => {
             <>
               <div className="input-group">
                 <label>Target Role (e.g. Frontend Developer)</label>
-                <input type="text" className={`${isDarkMode ? 'input-field' : 'input-field-light'}`} value={role} onChange={e => setRole(e.target.value)} required />
+                <input type="text" className="input-field" value={role} onChange={e => setRole(e.target.value)} required />
               </div>
               <div className="input-group">
                 <label>Target Company (e.g. Google) - Optional</label>
-                <input type="text" className={`${isDarkMode ? 'input-field' : 'input-field-light'}`} value={company} onChange={e => setCompany(e.target.value)} />
+                <input type="text" className="input-field" value={company} onChange={e => setCompany(e.target.value)} />
               </div>
               <div className="input-group">
                 <label>Job Description - Optional</label>
                 <textarea
-                  className={`${isDarkMode ? 'input-field' : 'input-field-light'}`}
+                  className="input-field"
                   rows="5"
                   value={jd}
                   onChange={e => setJd(e.target.value)}
@@ -97,7 +96,7 @@ const Dashboard = () => {
             <>
               <div className="input-group">
                 <label>Tech Stack (e.g. ReactJS, Node.js, Python, AWS)</label>
-                <input type="text" className={`${isDarkMode ? 'input-field' : 'input-field-light'}`} value={techStack} onChange={e => setTechStack(e.target.value)} required placeholder="Enter the specific technologies..." />
+                <input type="text" className="input-field" value={techStack} onChange={e => setTechStack(e.target.value)} required placeholder="Enter the specific technologies..." />
               </div>
             </>
           )}

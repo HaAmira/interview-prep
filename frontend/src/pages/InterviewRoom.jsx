@@ -14,23 +14,34 @@ const InterviewRoom = () => {
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [isEnding, setIsEnding] = useState(false);
+  const [interviewCompleted, setInterviewCompleted] = useState(false);
+  const [questionCount, setQuestionCount] = useState(location.state?.questionCount || 1);
+  const [maxQuestions, setMaxQuestions] = useState(location.state?.maxQuestions || null);
   const [isListening, setIsListening] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [micError, setMicError] = useState('');
 
   const messagesEndRef = useRef(null);
   const recognitionRef = useRef(null);
   const mediaStreamRef = useRef(null);
+  const audioContextRef = useRef(null);
   const shouldListenRef = useRef(false);
   const animationRef = useRef(null);
   const finalTranscriptRef = useRef('');
   const isEndingRef = useRef(false);
+  const completionTimerRef = useRef(null);
 
   const stopListening = useCallback(() => {
     shouldListenRef.current = false;
 
     if (recognitionRef.current) {
       recognitionRef.current.onend = null;
-      recognitionRef.current.stop();
+      recognitionRef.current.onerror = null;
+      try {
+        recognitionRef.current.stop();
+      } catch (err) {
+        console.error('Failed to stop speech recognition:', err);
+      }
       recognitionRef.current = null;
     }
 
@@ -42,6 +53,13 @@ const InterviewRoom = () => {
     if (animationRef.current) {
       cancelAnimationFrame(animationRef.current);
       animationRef.current = null;
+    }
+
+    if (audioContextRef.current) {
+      if (audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {});
+      }
+      audioContextRef.current = null;
     }
 
     setIsListening(false);
@@ -62,9 +80,36 @@ const InterviewRoom = () => {
   useEffect(() => {
     if (location.state?.initialMessage) {
       setMessages([{ role: 'ai', content: location.state.initialMessage }]);
+      if (location.state.questionCount) setQuestionCount(location.state.questionCount);
+      if (location.state.maxQuestions) setMaxQuestions(location.state.maxQuestions);
       speakText(location.state.initialMessage);
+      return;
     }
-  }, [location.state, speakText]);
+
+    const loadInterview = async () => {
+      try {
+        const token = localStorage.getItem('token');
+        const res = await axios.get(`${API_URL}/api/interview/${id}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const interview = res.data;
+        const visibleMessages = (interview.messages || []).filter(m => m.role !== 'system');
+        setMessages(visibleMessages);
+        const total = interview.maxQuestions || null;
+        setMaxQuestions(total);
+        const answered = visibleMessages.filter(m => m.role === 'user').length;
+        const current = total ? Math.min(total, answered + 1) : answered + 1;
+        setQuestionCount(current);
+        if (interview.status === 'completed' || (total && answered >= total)) {
+          setInterviewCompleted(true);
+        }
+      } catch (err) {
+        console.error(err);
+      }
+    };
+
+    loadInterview();
+  }, [id, location.state, speakText]);
 
   useEffect(() => {
     isEndingRef.current = isEnding;
@@ -75,7 +120,15 @@ const InterviewRoom = () => {
   }, [messages]);
 
   const detectAudioLevel = (stream) => {
-    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const audioContext = new AudioCtx();
+    audioContextRef.current = audioContext;
+    if (audioContext.state === 'suspended') {
+      audioContext.resume().catch(() => {});
+    }
+
     const analyser = audioContext.createAnalyser();
     const source = audioContext.createMediaStreamSource(stream);
     source.connect(analyser);
@@ -86,7 +139,9 @@ const InterviewRoom = () => {
 
     const checkVolume = () => {
       if (!shouldListenRef.current) {
-        audioContext.close();
+        if (audioContext.state !== 'closed') {
+          audioContext.close().catch(() => {});
+        }
         return;
       }
 
@@ -101,23 +156,36 @@ const InterviewRoom = () => {
   };
 
   const handleListen = async () => {
-    if (loading || isEnding) return;
+    if (loading || isEnding || interviewCompleted) return;
+
+    setMicError('');
+
+    if (isListening) {
+      stopListening();
+      return;
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setMicError('Speech recognition is not supported in this browser. Please use Chrome or Edge.');
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicError('Microphone access requires HTTPS or localhost.');
+      return;
+    }
+
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
 
     try {
-      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-      if (!SpeechRecognition) {
-        alert('Speech Recognition not supported.');
-        return;
-      }
-
-      if (isListening) {
-        stopListening();
-        return;
-      }
-
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       mediaStreamRef.current = stream;
+
+      shouldListenRef.current = true;
+      finalTranscriptRef.current = input.trim() ? `${input.trim()} ` : '';
       detectAudioLevel(stream);
 
       const recognition = new SpeechRecognition();
@@ -125,9 +193,6 @@ const InterviewRoom = () => {
       recognition.continuous = true;
       recognition.interimResults = true;
       recognition.lang = 'en-US';
-
-      finalTranscriptRef.current = '';
-      shouldListenRef.current = true;
 
       recognition.onstart = () => setIsListening(true);
 
@@ -149,6 +214,20 @@ const InterviewRoom = () => {
 
       recognition.onerror = (event) => {
         console.error('Speech error:', event.error);
+
+        if (event.error === 'no-speech' || (event.error === 'aborted' && !shouldListenRef.current)) {
+          return;
+        }
+
+        const errorMessages = {
+          'not-allowed': 'Microphone permission was denied. Allow mic access in your browser settings.',
+          'service-not-allowed': 'Speech recognition service was blocked by the browser.',
+          'audio-capture': 'No working microphone was detected.',
+          network: 'Speech recognition requires an active internet connection in Chrome/Edge.'
+        };
+
+        setMicError(errorMessages[event.error] || `Microphone error: ${event.error}`);
+        stopListening();
       };
 
       recognition.onend = () => {
@@ -158,50 +237,32 @@ const InterviewRoom = () => {
           recognitionRef.current?.start();
         } catch (err) {
           console.error('Auto-restart failed', err);
+          setMicError('Microphone stopped unexpectedly. Click the mic button to resume.');
+          stopListening();
         }
       };
 
       recognition.start();
     } catch (error) {
       console.error(error);
+      stopListening();
+      if (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError') {
+        setMicError('Microphone permission denied. Please allow microphone access and try again.');
+      } else if (error.name === 'NotFoundError' || error.name === 'DevicesNotFoundError') {
+        setMicError('No microphone device found. Connect a mic and try again.');
+      } else {
+        setMicError('Unable to access microphone.');
+      }
     }
   };
 
-  const sendMessage = async (e) => {
-    e.preventDefault();
+  const finalizeInterview = useCallback(async ({ speakThanks = false } = {}) => {
+    if (isEndingRef.current) return;
 
-    if (!input.trim() || loading || isEnding) return;
-
-    const userMessage = input.trim();
-    setInput('');
-    finalTranscriptRef.current = '';
-
-    setMessages(prev => [...prev, { role: 'user', content: userMessage }]);
-    setLoading(true);
-
-    try {
-      const token = localStorage.getItem('token');
-      const res = await axios.post(
-        `${API_URL}/api/interview/${id}/reply`,
-        { content: userMessage },
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-
-      const aiReply = res.data.message;
-      setMessages(prev => [...prev, { role: 'ai', content: aiReply }]);
-      speakText(aiReply);
-    } catch (err) {
-      console.error(err);
-      alert(err.response?.data?.message || 'Failed to send message');
-    } finally {
-      setLoading(false);
+    if (completionTimerRef.current) {
+      clearTimeout(completionTimerRef.current);
+      completionTimerRef.current = null;
     }
-  };
-
-  const endInterview = async () => {
-    if (loading || isEnding) return;
-
-    if (!window.confirm('End interview and generate feedback?')) return;
 
     setIsEnding(true);
     isEndingRef.current = true;
@@ -209,6 +270,14 @@ const InterviewRoom = () => {
 
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
+      if (speakThanks) {
+        const thanksUtterance = new SpeechSynthesisUtterance(
+          'Thank you for taking this interview. Generating your feedback report now.'
+        );
+        thanksUtterance.rate = 1.0;
+        thanksUtterance.pitch = 1.0;
+        window.speechSynthesis.speak(thanksUtterance);
+      }
     }
 
     setLoading(true);
@@ -230,10 +299,75 @@ const InterviewRoom = () => {
     } finally {
       setLoading(false);
     }
+  }, [id, navigate, stopListening]);
+
+  const sendMessage = async (e) => {
+    e.preventDefault();
+
+    if (!input.trim() || loading || isEnding || interviewCompleted) return;
+
+    stopListening();
+    setMicError('');
+    const userMessage = input.trim();
+    setInput('');
+    finalTranscriptRef.current = '';
+
+    setMessages(prev => [...prev, { role: 'user', content: userMessage }]);
+    setLoading(true);
+
+    try {
+      const token = localStorage.getItem('token');
+      const res = await axios.post(
+        `${API_URL}/api/interview/${id}/reply`,
+        { content: userMessage },
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+
+      const { message: aiReply, completed, questionCount: nextCount, maxQuestions: totalQuestions } = res.data;
+      if (nextCount) setQuestionCount(nextCount);
+      if (totalQuestions) setMaxQuestions(totalQuestions);
+
+      setMessages(prev => [...prev, { role: 'ai', content: aiReply }]);
+      speakText(aiReply);
+
+      if (completed) {
+        setInterviewCompleted(true);
+        stopListening();
+        completionTimerRef.current = setTimeout(() => {
+          finalizeInterview({ speakThanks: false });
+        }, 3500);
+      }
+    } catch (err) {
+      console.error(err);
+      alert(err.response?.data?.message || 'Failed to send message');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const endInterview = async () => {
+    if (loading || isEnding) return;
+
+    if (!interviewCompleted && !window.confirm('End interview and generate feedback?')) return;
+
+    if (!interviewCompleted) {
+      setMessages(prev => [
+        ...prev,
+        {
+          role: 'ai',
+          content: 'Thank you for taking this interview today! Preparing your feedback report now...'
+        }
+      ]);
+    }
+
+    await finalizeInterview({ speakThanks: !interviewCompleted });
   };
 
   useEffect(() => {
     return () => {
+      if (completionTimerRef.current) {
+        clearTimeout(completionTimerRef.current);
+      }
       stopListening();
 
       if ('speechSynthesis' in window) {
@@ -257,17 +391,23 @@ const InterviewRoom = () => {
         style={{
           display: 'flex',
           justifyContent: 'space-between',
+          alignItems: 'center',
           marginBottom: '1rem'
         }}
       >
-        <h2 className="gradient-text">Live Interview Room</h2>
+        <div>
+          <h2 className="gradient-text">Live Interview Room</h2>
+          <div style={{ color: 'var(--text-muted)', fontSize: '0.9rem', marginTop: '0.25rem' }}>
+            Question {questionCount}{maxQuestions ? ` of ${maxQuestions}` : ''}
+          </div>
+        </div>
 
         <button
           className="btn btn-secondary"
           onClick={endInterview}
           disabled={loading || isEnding}
         >
-          {isEnding ? 'Ending...' : 'End Interview'}
+          {isEnding ? 'Ending...' : interviewCompleted ? 'View Feedback' : 'End Interview'}
         </button>
       </header>
 
@@ -289,6 +429,33 @@ const InterviewRoom = () => {
         <div ref={messagesEndRef} />
       </div>
 
+      {interviewCompleted && (
+        <div
+          className="glass-panel"
+          style={{
+            marginTop: '1rem',
+            padding: '0.85rem 1.25rem',
+            textAlign: 'center',
+            color: 'var(--success)'
+          }}
+        >
+          Thank you for completing the interview! Preparing your feedback report...
+        </div>
+      )}
+
+      {micError && (
+        <div
+          style={{
+            marginTop: '0.75rem',
+            color: 'var(--danger)',
+            fontSize: '0.9rem',
+            textAlign: 'center'
+          }}
+        >
+          {micError}
+        </div>
+      )}
+
       <form
         onSubmit={sendMessage}
         style={{
@@ -307,8 +474,9 @@ const InterviewRoom = () => {
           <button
             type="button"
             onClick={handleListen}
-            disabled={loading || isEnding}
+            disabled={loading || isEnding || interviewCompleted}
             className={`btn ${isListening ? '' : 'btn-secondary'}`}
+            title={isListening ? 'Stop microphone' : 'Start microphone'}
             style={{
               borderRadius: '50%',
               width: '48px',
@@ -344,14 +512,14 @@ const InterviewRoom = () => {
           style={{ flex: 1 }}
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Speak or type..."
-          disabled={loading || isEnding}
+          placeholder={interviewCompleted ? 'Interview complete. Generating report...' : 'Speak or type...'}
+          disabled={loading || isEnding || interviewCompleted}
         />
 
         <button
           type="submit"
           className="btn"
-          disabled={loading || isEnding || !input.trim()}
+          disabled={loading || isEnding || interviewCompleted || !input.trim()}
         >
           <Send size={20} />
         </button>

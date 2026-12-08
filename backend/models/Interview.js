@@ -14,6 +14,7 @@ const interviewSchema = new mongoose.Schema({
     targetCompany: { type: String },
     jobDescription: { type: String },
     messages: [messageSchema],
+    maxQuestions: { type: Number, default: 12, min: 10, max: 15 },
     status: { type: String, enum: ['in-progress', 'completed'], default: 'in-progress' },
     feedback: { type: String },
     feedbackReport: { type: mongoose.Schema.Types.Mixed },

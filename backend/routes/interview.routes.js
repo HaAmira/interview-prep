@@ -4,23 +4,38 @@ const { groq } = require('../utils/groq');
 const Interview = require('../models/Interview');
 const jwt = require('jsonwebtoken');
 
-const MODEL = "llama-3.3-70b-versatile";
+const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+const MIN_QUESTIONS = 10;
+const MAX_QUESTIONS = 15;
+
+const getQuestionLimit = (requestedLimit) => {
+    const parsed = Number(requestedLimit);
+    if (Number.isInteger(parsed) && parsed >= MIN_QUESTIONS && parsed <= MAX_QUESTIONS) {
+        return parsed;
+    }
+    return Math.floor(Math.random() * (MAX_QUESTIONS - MIN_QUESTIONS + 1)) + MIN_QUESTIONS;
+};
 
 const questionFocusAreas = [
     'fundamentals and core concepts',
     'real project experience',
+    'core technical fundamentals and internals',
+    'coding and problem-solving logic',
     'debugging and troubleshooting',
     'performance and optimization',
     'security and edge cases',
-    'system design trade-offs',
+    'system design and trade-offs',
+    'database and API architecture',
     'testing and maintainability',
     'collaboration and communication',
     'architecture decisions',
+    'real-world technical implementation',
     'production incident handling'
 ];
 
 const liveAnswerRule = `During the live interview:
-- Ask exactly one interview question at a time.
+- Ask exactly one technical or role-relevant interview question at a time.
+- Prioritize technical questions (core concepts, practical implementation, debugging, optimization, and system design) throughout the interview.
 - After each candidate answer, respond in this short format only:
   "Verdict: Correct/Partially correct/Not correct - <one short reason>."
   "Next question: <one question>"
@@ -103,9 +118,22 @@ const formatLiveReply = (data) => {
     const allowedVerdicts = ['Correct', 'Partially correct', 'Not correct'];
     const verdict = allowedVerdicts.find(item => item.toLowerCase() === String(data.verdict || '').toLowerCase()) || 'Partially correct';
     const reason = limitWords(data.reason || 'Your answer needs a little more precision.', 18);
-    const nextQuestion = data.nextQuestion || 'Can you give a practical example from a project you worked on?';
+    const rawNextQuestion = String(data.nextQuestion || '').split('\n')[0].trim();
+    const nextQuestion = rawNextQuestion || 'Can you explain a technical challenge you solved and how you debugged it?';
 
     return `Verdict: ${verdict} - ${reason}\nNext question: ${nextQuestion}`;
+};
+
+const formatFinalReply = (data) => {
+    const allowedVerdicts = ['Correct', 'Partially correct', 'Not correct'];
+    const verdict = allowedVerdicts.find(item => item.toLowerCase() === String(data.verdict || '').toLowerCase()) || 'Partially correct';
+    const reason = limitWords(data.reason || 'Your final answer has been recorded for review.', 18);
+    const fallbackClosing = 'Thank you for your time and thoughtful answers today! Your interview is now complete.';
+    const rawClosing = String(data.closing || '').replace(/Next question:[\s\S]*/i, '').trim();
+    const safeClosing = rawClosing && !rawClosing.includes('?') ? rawClosing : fallbackClosing;
+    const closing = limitWords(safeClosing, 28);
+
+    return `Verdict: ${verdict} - ${reason}\n${closing}`;
 };
 
 const getQuestionFocus = () => {
@@ -129,6 +157,12 @@ const extractQuestionFromAiMessage = (content = '') => {
 
     const questionMatch = content.match(/Question:\s*([\s\S]*?\?)/i);
     if (questionMatch) return questionMatch[1].trim();
+
+    const nextQuestionLine = content.match(/Next question:\s*(.+)/i);
+    if (nextQuestionLine) return nextQuestionLine[1].trim();
+
+    const questionLine = content.match(/Question:\s*(.+)/i);
+    if (questionLine) return questionLine[1].trim();
 
     const questions = content.match(/[^?]+\?/g) || [];
     return questions.length ? questions[questions.length - 1].trim() : '';
@@ -231,7 +265,8 @@ const protect = (req, res, next) => {
 
 router.post('/start', protect, async (req, res) => {
     try {
-        const { targetRole, targetCompany, jobDescription, interviewType, techStack } = req.body;
+        const { targetRole, targetCompany, jobDescription, interviewType, techStack, maxQuestions: requestedMaxQuestions } = req.body;
+        const maxQuestions = getQuestionLimit(requestedMaxQuestions);
         const questionFocus = getQuestionFocus();
         const recentInterviewQuery = {
             userId: req.user.id,
@@ -254,23 +289,25 @@ router.post('/start', protect, async (req, res) => {
         const recentQuestionRule = recentQuestions.length
             ? `Avoid repeating these questions from the user's recent interviews:\n${recentQuestions.map((question, index) => `${index + 1}. ${question}`).join('\n')}`
             : '';
-        
+
         let systemPrompt = '';
         if (interviewType === 'tech-stack') {
-             systemPrompt = `You are an expert technical interviewer specializing in the ${techStack} technology stack. 
+            systemPrompt = `You are an expert technical interviewer specializing in the ${techStack} technology stack. 
 Your goal is to conduct a realistic, rigorous technical interview focusing on ${techStack}. Ask one question at a time. Probe deeper into their answers. If they don't know something, behave like a real interviewer. 
 ${liveAnswerRule}
 ${recentQuestionRule}
+This interview will have ${maxQuestions} questions in total.
 This interview's question focus should start with ${questionFocus}, then rotate to different topics.
 Start by greeting the candidate, introducing yourself briefly, and asking one fresh technical question about ${techStack}.`;
         } else {
-             systemPrompt = `You are an expert technical and behavioral interviewer for ${targetCompany || 'a top technology company'} interviewing a candidate for the role of ${targetRole}. 
+            systemPrompt = `You are an expert technical and behavioral interviewer for ${targetCompany || 'a top technology company'} interviewing a candidate for the role of ${targetRole}. 
 Job Description: ${jobDescription || 'N/A'}. 
-Your goal is to conduct a realistic, rigorous interview. Ask one question at a time. Probe deeper into their answers. If they don't know something, behave like a real interviewer. 
+Your goal is to conduct a realistic, rigorous interview focused primarily on technical skills for ${targetRole} (concepts, practical coding/implementation, debugging, system design, and trade-offs), mixed with brief behavioral follow-ups where relevant. Ask one question at a time. Probe deeper into their answers. If they don't know something, behave like a real interviewer. 
 ${liveAnswerRule}
 ${recentQuestionRule}
-This interview's question focus should start with ${questionFocus}, then rotate to different topics.
-Start by greeting the candidate, introducing yourself briefly, and asking one fresh question for this role.`;
+This interview will have ${maxQuestions} questions in total (never more than ${MAX_QUESTIONS}).
+This interview's question focus should start with ${questionFocus}, then rotate to different technical topics.
+Start by greeting the candidate, introducing yourself briefly, and asking one fresh technical question for the ${targetRole} role.`;
         }
 
         // Initialize Groq chat
@@ -288,10 +325,10 @@ Return only valid JSON with this shape:
             messages: messages,
             model: MODEL,
             temperature: 0.75,
-            max_completion_tokens: 180,
+            max_completion_tokens: 1024,
             response_format: { type: "json_object" },
         });
-        
+
         const rawMessage = chatCompletion.choices[0]?.message?.content || "";
         const aiMessage = formatInitialQuestion(extractJsonObject(rawMessage) || {}, interviewType === 'tech-stack' ? techStack : targetRole);
 
@@ -302,6 +339,7 @@ Return only valid JSON with this shape:
             targetRole,
             targetCompany,
             jobDescription,
+            maxQuestions,
             messages: [
                 { role: 'system', content: systemPrompt },
                 { role: 'ai', content: aiMessage }
@@ -309,7 +347,7 @@ Return only valid JSON with this shape:
         });
         await interview.save();
 
-        res.status(201).json({ interviewId: interview._id, message: aiMessage });
+        res.status(201).json({ interviewId: interview._id, message: aiMessage, questionCount: 1, maxQuestions });
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
@@ -322,51 +360,83 @@ router.post('/:id/reply', protect, async (req, res) => {
         if (!interview) return res.status(404).json({ message: 'Interview not found' });
         if (interview.status === 'completed') return res.status(400).json({ message: 'Interview completed' });
 
+        const maxQuestions = Math.min(
+            MAX_QUESTIONS,
+            Math.max(MIN_QUESTIONS, Number(interview.maxQuestions) || 12)
+        );
+        const previousUserAnswers = interview.messages.filter(m => m.role === 'user').length;
+        if (previousUserAnswers >= maxQuestions) {
+            return res.status(200).json({
+                message: 'Thank you for completing all the interview questions! Please review your feedback report.',
+                completed: true,
+                questionCount: maxQuestions,
+                maxQuestions
+            });
+        }
+
         interview.messages.push({ role: 'user', content });
-        
+        const answeredCount = previousUserAnswers + 1;
+        const isFinalAnswer = answeredCount >= maxQuestions;
+
         const askedQuestions = extractAskedQuestions(interview.messages);
 
         // Reconstruct history
         const history = interview.messages.map(m => {
-             if(m.role === 'system'){
-                 return { role: "system", content: m.content };
-             }
-             if(m.role === 'ai') {
-                 return { role: "assistant", content: m.content };
-             }
-             return { role: "user", content: m.content };
+            if (m.role === 'system') {
+                return { role: "system", content: m.content };
+            }
+            if (m.role === 'ai') {
+                return { role: "assistant", content: m.content };
+            }
+            return { role: "user", content: m.content };
         });
 
         // Insert initial acknowledgment for the system prompt
         history.splice(1, 0, { role: "assistant", content: "Understood. I will act as the interviewer." });
-        history.push({
-            role: "system",
-            content: `${liveAnswerRule}
-Return only valid JSON with this exact shape:
-{"verdict":"Correct or Partially correct or Not correct","reason":"one short reason under 18 words","nextQuestion":"one new interview question"}`
-        });
-        if (askedQuestions.length) {
+        if (isFinalAnswer) {
             history.push({
                 role: "system",
-                content: `Already asked questions in this interview. Do not repeat or rephrase these as the next question:\n${askedQuestions.map((question, index) => `${index + 1}. ${question}`).join('\n')}`
+                content: `This was the final question (${answeredCount} of ${maxQuestions}). Do not ask another question. Give a brief verdict on the candidate's last answer and warmly thank the candidate for completing the interview.
+Return only valid JSON with this exact shape:
+{"verdict":"Correct or Partially correct or Not correct","reason":"one short reason under 18 words","closing":"warm thank-you message under 25 words without any question"}`
             });
+        } else {
+            history.push({
+                role: "system",
+                content: `${liveAnswerRule}
+This is question ${answeredCount + 1} of ${maxQuestions}. Ask one clear technical question (or technical follow-up) relevant to the role or tech stack, rotating technical topics.
+Return only valid JSON with this exact shape:
+{"verdict":"Correct or Partially correct or Not correct","reason":"one short reason under 18 words","nextQuestion":"one new technical interview question"}`
+            });
+            if (askedQuestions.length) {
+                history.push({
+                    role: "system",
+                    content: `Already asked questions in this interview. Do not repeat or rephrase these as the next question:\n${askedQuestions.map((question, index) => `${index + 1}. ${question}`).join('\n')}`
+                });
+            }
         }
 
         const chatCompletion = await groq.chat.completions.create({
             messages: history,
             model: MODEL,
             temperature: 0.45,
-            max_completion_tokens: 220,
+            max_completion_tokens: 1024,
             response_format: { type: "json_object" },
         });
-        
+
         const rawMessage = chatCompletion.choices[0]?.message?.content || "";
-        const aiMessage = formatLiveReply(extractJsonObject(rawMessage) || {});
+        const parsedReply = extractJsonObject(rawMessage) || {};
+        const aiMessage = isFinalAnswer ? formatFinalReply(parsedReply) : formatLiveReply(parsedReply);
 
         interview.messages.push({ role: 'ai', content: aiMessage });
         await interview.save();
 
-        res.status(200).json({ message: aiMessage });
+        res.status(200).json({
+            message: aiMessage,
+            completed: isFinalAnswer,
+            questionCount: isFinalAnswer ? maxQuestions : answeredCount + 1,
+            maxQuestions
+        });
 
     } catch (error) {
         res.status(500).json({ error: error.message });
@@ -435,6 +505,15 @@ Rules:
             ? Math.round(questionScores.reduce((sum, value) => sum + value, 0) / questionScores.length)
             : 0;
         const feedbackText = buildFeedbackText(report, score);
+
+        const lastMessage = interview.messages[interview.messages.length - 1];
+        const hasClosingThanks = lastMessage?.role === 'ai' && /\bthank(s| you)\b/i.test(lastMessage.content || '');
+        if (!hasClosingThanks) {
+            interview.messages.push({
+                role: 'ai',
+                content: 'Thank you for taking this interview today! Your responses have been saved and your feedback report is ready.'
+            });
+        }
 
         interview.status = 'completed';
         interview.feedback = feedbackText;
